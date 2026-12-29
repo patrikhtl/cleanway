@@ -3,7 +3,7 @@
 Uninstall a program **and** the folders it left behind.
 
 > **This project is vibe coded.** The code was written by an AI (Claude). The idea, the feedback and the
-> testing on a real Arch system came from a human. It has an automated test suite, but please read the
+> testing on a real Arch system came from me. It has an automated test suite, but please read the
 > script before you trust it with your files.
 
 Package managers never touch your home folder, so `~/.config`, `~/.cache` and friends keep filling up
@@ -20,7 +20,7 @@ Found:
 Which ones should go? (e.g. 1 3 5-8 | a = all except similar | h = home only | Enter = none)
 ```
 
-The interface is English or German, depending on your locale.
+The interface is English or German, depending on your locale. But i wanna add more languages in the future
 
 ## Install
 
