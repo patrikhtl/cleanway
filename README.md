@@ -56,17 +56,18 @@ folders with unrelated names, and it cannot know about programs you installed by
 
 ## Supported systems
 
-| | Uninstall | Leftovers | `--orphans` | `--old` |
-|---|---|---|---|---|
-| Arch and derivatives (pacman) | yes | yes | yes | yes |
-| Debian, Ubuntu, Mint (apt) | yes | yes | yes | yes |
-| openSUSE (zypper) | yes | yes | yes | yes |
-| Fedora (dnf) | yes | yes | yes | no |
-| Void (xbps), Alpine (apk) | yes | yes | yes | no |
-| Others (NixOS, Gentoo, Silverblue, ...) | no | home only | no | no |
+`cleanway` is currently meant for these distributions:
 
-Status: used on a real Arch system and tested with real apt on Ubuntu. The other package managers
-were only simulated so far; the GitHub workflow runs the tests on the real distributions.
+| | Status |
+|---|---|
+| Arch Linux | works, tried by hand on a real system (the automated test does not pass yet) |
+| Debian | works, tested automatically |
+| Ubuntu | works, tested automatically |
+| Fedora | works, tested automatically (`--old` is not available) |
+
+**Not supported yet:** openSUSE, Void and Alpine. There is code for them, but the tests still fail, so
+please do not rely on it. Other distributions are untested. Help is welcome, see
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Tests
 
@@ -75,7 +76,7 @@ were only simulated so far; the GitHub workflow runs the tests on the real distr
 ## Contributing
 
 Contributions are welcome, whether you write code yourself or use an AI for it. See
-[CONTRIBUTING.md](CONTRIBUTING.md). Reports from distributions other than Arch and Ubuntu help the most.
+[CONTRIBUTING.md](CONTRIBUTING.md). Reports from distributions that are not supported yet help the most.
 
 ## License
 

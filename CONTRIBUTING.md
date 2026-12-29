@@ -17,7 +17,7 @@ If `cleanway` offers something that should **not** be deleted, that is the most 
 1. Fork the repository and create a branch.
 2. Make your change. User-facing texts need a German and an English version: `m "deutsch" "english"`.
 3. Add a test to `tests/test.sh` if behaviour changes.
-4. Open the pull request. GitHub runs the tests on several distributions.
+4. Open the pull request. GitHub runs the tests on Debian, Ubuntu and Fedora.
 
 The tests change the system, so only run them as root in a container or VM:
 
