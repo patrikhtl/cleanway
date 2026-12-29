@@ -1,0 +1,31 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  distro:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "archlinux:latest",                   setup: "pacman -Syu --noconfirm --needed sudo expect glib2 findutils gawk" }
+          - { image: "debian:stable",                      setup: "apt-get update && apt-get install -y sudo expect libglib2.0-bin gawk" }
+          - { image: "ubuntu:latest",                      setup: "apt-get update && apt-get install -y sudo expect libglib2.0-bin gawk" }
+          - { image: "fedora:latest",                      setup: "dnf install -y sudo expect glib2 findutils gawk util-linux" }
+          - { image: "opensuse/tumbleweed:latest",         setup: "zypper -n install sudo expect glib2-tools findutils gawk shadow gzip" }
+          - { image: "ghcr.io/void-linux/void-glibc:latest", setup: "xbps-install -Syu xbps && xbps-install -Syu && xbps-install -y bash sudo expect glib findutils gawk shadow" }
+          - { image: "alpine:latest",                      setup: "apk add bash sudo expect glib findutils gawk shadow coreutils" }
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: run tests in container
+        env:
+          IMAGE: ${{ matrix.image }}
+          SETUP: ${{ matrix.setup }}
+        run: docker run --rm -v "$PWD:/src:ro" "$IMAGE" sh -c "$SETUP && bash /src/tests/real.sh && bash /src/tests/test.sh"
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -S warning cleanway

@@ -1,0 +1,707 @@
+#!/usr/bin/env bash
+# cleanway - remove a program together with the folders it left behind
+# Deinstalliert Programme und räumt übrig gebliebene Ordner auf (Home und System).
+#
+# Package managers: pacman, apt, dnf, zypper, xbps, apk. Elsewhere: leftovers in $HOME only.
+# Safety rules:
+#   - system files are only offered if no installed package owns them
+#   - nothing is deleted directly, everything goes to a trash folder first
+#   - without a complete file list from the package manager, the system is left alone
+set -uo pipefail
+
+readonly VERSION=1.1.0
+readonly SYSTEMKORB=/var/cleanway-trash   # Papierkorb für Systemdateien
+
+# ---------- Sprache ----------
+sprache=${CLEANWAY_LANG:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}
+# m "deutsch" "english"
+m() { if [[ $sprache == de* ]]; then printf '%s\n' "$1"; else printf '%s\n' "$2"; fi; }
+fehler() { m "$1" "$2" >&2; exit 1; }
+# ja "deutsche Frage" "english question"
+ja() {
+    local antwort=
+    read -rp "$(m "$1 [j/N]" "$2 [y/N]") " antwort
+    [[ $antwort == [jJyY] ]]
+}
+
+# ---------- Distro erkennen ----------
+erkenne_pm() {
+    # Fedora Silverblue & Co. haben ein schreibgeschütztes System
+    [[ -e /run/ostree-booted ]] && return
+    local ids
+    # shellcheck disable=SC1090
+    ids=$( . "${CLEANWAY_OS_RELEASE:-/etc/os-release}" 2>/dev/null; echo " ${ID:-} ${ID_LIKE:-} " )
+    case $ids in
+        *" arch "*)                echo pacman; return ;;
+        *" debian "*|*" ubuntu "*) echo apt;    return ;;
+        *" fedora "*|*" rhel "*)   echo dnf;    return ;;
+        *" suse "*|*" opensuse"*)  echo zypper; return ;;
+        *" void "*)                echo xbps;   return ;;
+        *" alpine "*)              echo apk;    return ;;
+        *" nixos "*|*" gentoo "*)  return ;;
+    esac
+    if   command -v apt-get      >/dev/null; then echo apt
+    elif command -v dnf          >/dev/null; then echo dnf
+    elif command -v zypper       >/dev/null; then echo zypper
+    elif command -v xbps-install >/dev/null; then echo xbps
+    elif command -v pacman       >/dev/null; then echo pacman
+    elif command -v apk          >/dev/null; then echo apk
+    fi
+}
+
+# ---------- Paketmanager ----------
+installierte() {   # Namen aller installierten Pakete
+    case $PM in
+        pacman)     pacman -Qq ;;
+        apt)        dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' | awk '$1 ~ /^.i/ {print $2}' ;;
+        dnf|zypper) rpm -qa --qf '%{NAME}\n' ;;
+        xbps)       xbps-query -l | awk '{sub(/-[^-]*$/, "", $2); print $2}' ;;
+        apk)        apk info ;;
+    esac 2>/dev/null | sort -u
+}
+ist_installiert() { grep -qxF -- "$1" <<<"$(installierte)"; }
+
+dateien() {        # Dateien eines Pakets
+    case $PM in
+        pacman)     pacman -Qlq -- "$1" ;;
+        apt)        dpkg -L "$1" ;;
+        dnf|zypper) rpm -ql "$1" ;;
+        xbps)       xbps-query -f "$1" | sed 's/ -> .*//' ;;
+        apk)        apk info -L "$1" ;;
+    esac 2>/dev/null
+}
+
+alle_dateien() {   # Dateien aller installierten Pakete
+    local p f
+    case $PM in
+        pacman)     pacman -Qlq ;;
+        apt)        dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' |
+                        awk '$1 ~ /^.i/ {print $2}' | while read -r p; do
+                        for f in "/var/lib/dpkg/info/$p.list" "/var/lib/dpkg/info/${p%%:*}.list"; do
+                            [[ -r $f ]] && { cat "$f"; break; }
+                        done
+                    done ;;
+        dnf|zypper) rpm -qal ;;
+        xbps)       installierte | while read -r p; do xbps-query -f "$p" | sed 's/ -> .*//'; done ;;
+        apk)        installierte | while read -r p; do apk info -L "$p" | sed 's#^\([^/]\)#/\1#'; done ;;
+    esac 2>/dev/null
+}
+
+als_root() {
+    if   command -v sudo >/dev/null; then sudo "$@"
+    elif command -v doas >/dev/null; then doas "$@"
+    else m "Weder sudo noch doas gefunden." "Neither sudo nor doas found." >&2; return 1; fi
+}
+
+entfernen() {
+    case $PM in
+        pacman) als_root pacman -Rns -- "$1" ;;
+        apt)    als_root apt-get purge --autoremove "$1" ;;
+        dnf)    als_root dnf remove "$1" ;;
+        zypper) als_root zypper remove --clean-deps "$1" ;;
+        xbps)   als_root xbps-remove -R "$1" ;;
+        apk)    als_root apk del "$1" ;;
+    esac
+}
+
+logdatei() {       # nur diese drei führen ein lesbares Log über entfernte Pakete
+    case $PM in
+        pacman) echo /var/log/pacman.log ;;
+        apt)    echo /var/log/dpkg.log ;;
+        zypper) echo /var/log/zypp/history ;;
+    esac
+}
+entfernte() {      # früher entfernte Pakete, Ausgabe: "R name datum"
+    local log f; log=$(logdatei)
+    [[ -n $log && -r $log ]] || return 0
+    case $PM in
+        pacman) sed -nE 's/^\[([0-9-]{10}).*\[ALPM\] removed ([^ ]+) .*/R \2 \1/p' "$log" ;;
+        apt)    for f in "$log"*; do [[ -r $f ]] && gzip -cdf "$f"; done |
+                    awk '$3 == "remove" {sub(/:.*/, "", $4); print "R", $4, $1}' ;;
+        zypper) awk -F'|' '$2 ~ /^remove *$/ {print "R", $3, substr($1, 1, 10)}' "$log" ;;
+    esac
+}
+
+# ---------- Hilfsfunktionen ----------
+kurzname() {       # Endungen, die im Ordnernamen meist fehlen
+    local n=$1 e
+    for e in -bin -git -appimage -stable -esr; do n=${n%"$e"}; done
+    echo "$n"
+}
+im_home() {        # gehört der Pfad dem Benutzer (auch bei verlegten XDG-Ordnern)?
+    local w
+    for w in "$HOME" "$KONF" "$DATEN" "$STATUS" "$CACHE"; do [[ $1 == "$w"/* ]] && return 0; done
+    return 1
+}
+anzeige() { if [[ $1 == "$HOME"/* ]]; then printf '%s\n' "~${1#"$HOME"}"; else printf '%s\n' "$1"; fi; }
+
+# Zerlegt "BraveSoftware" oder "org.mozilla.firefox" in einzelne Wörter: " brave software "
+woerter() {
+    local n
+    n=$(sed -E 's/([a-z])([A-Z])/\1 \2/g; s/[^A-Za-z0-9]+/ /g' <<<"$1")
+    printf ' %s ' "${n,,}"
+}
+# Kommt das Suchwort als ganzes Wort im Namen vor? "git" passt zu "git-lfs", aber nicht zu "digital"
+passt_genau() {
+    local name=$1 wort such
+    for wort in "${suchwoerter[@]}"; do
+        such=${wort,,}; such=${such//[^a-z0-9]/ }
+        [[ $(woerter "$name") == *" $such "* || $(woerter "${name,,}") == *" $such "* ]] && return 0
+    done
+    return 1
+}
+
+steam_bibliotheken() {
+    local w
+    for w in "$DATEN/Steam" "$HOME/.steam/steam" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
+        [[ -d $w ]] || continue
+        echo "$w"
+        sed -nE 's/^[[:space:]]*"path"[[:space:]]+"(.*)"/\1/p' "$w/steamapps/libraryfolders.vdf" 2>/dev/null
+    done | sort -u
+}
+
+# Schreibt die Dateien aller Pakete in eine Datei. Fehler, wenn die Liste unvollständig wirkt,
+# denn ohne vollständige Liste wäre das Aufräumen im System zu gefährlich.
+schreibe_besitz() {
+    local l angleichen=(-e ';')
+    # /lib, /bin usw. sind oft nur Links nach /usr, darum Pfade angleichen
+    for l in /bin /sbin /lib /lib64 /usr/sbin /usr/lib64; do
+        [[ -L $l ]] && angleichen+=(-e "s#^$l/#$(readlink -f "$l")/#")
+    done
+    alle_dateien | sed "${angleichen[@]}" >"$1" || return 1
+    (( $(wc -l <"$1") >= ${CLEANWAY_MIN_DATEIEN:-500} ))
+}
+
+# Wirft alles raus, was einem installierten Paket gehört oder so etwas enthält
+nur_herrenlose() {
+    local kand=$1 besitz=$2 pfad ziel
+    awk '
+        FNR == NR { kand[$0]; next }
+        { sub(/\/$/, ""); while ($0 != "") { if ($0 in kand) delete kand[$0]; sub(/\/[^\/]*$/, "") } }
+        END { for (k in kand) print k }
+    ' "$kand" <(grep -F -f "$kand" "$besitz") | sort | while IFS= read -r pfad; do
+        # Links auf Dateien von installierten Paketen behalten (z. B. aktivierte Dienste)
+        if [[ -L $pfad && -e $pfad ]]; then
+            ziel=$(readlink -f -- "$pfad")
+            grep -qxF -- "$ziel" "$besitz" && continue
+        fi
+        printf '%s\n' "$pfad"
+    done
+}
+
+# Kandidaten im System; ausgenommen sind Paketdatenbanken, Kernel, Container und Zugangsdaten
+system_kandidaten() {
+    local eintrag ordner tiefe
+    for eintrag in /etc:4 /opt:2 /srv:2 /usr/local:4 /usr/bin:1 /usr/lib:3 /usr/libexec:2 /usr/include:2 \
+                   /usr/share:3 /usr/share/icons/hicolor:4 /var/lib:3 /var/cache:3 /var/log:2 /var/spool:2 \
+                   /var/opt:2 /var/games:2 /var/tmp:1; do
+        ordner=${eintrag%:*}; tiefe=${eintrag##*:}
+        [[ -d $ordner && ! -L $ordner ]] || continue
+        LC_ALL=C find "$ordner" -xdev -mindepth 1 -maxdepth "$tiefe" \
+            \( -name '*'$'\n''*' -o -name __pycache__ -o -name testdata -o -path '*/python[0-9]*/*' \
+               -o -path '/etc/passwd*' -o -path '/etc/shadow*' -o -path '/etc/group*' -o -path '/etc/gshadow*' \
+               -o -path '/etc/subuid*' -o -path '/etc/subgid*' -o -path '/etc/sudoers*' -o -path '/etc/doas*' \
+               -o -path /etc/fstab -o -path /etc/crypttab -o -path '/etc/host*' -o -path /etc/machine-id \
+               -o -path '/etc/local*' -o -path /etc/ssh -o -path /etc/pam.d -o -path /etc/ssl -o -path /etc/pki \
+               -o -path /etc/ca-certificates -o -path /etc/pacman.d/gnupg -o -path '/etc/mkinitcpio*' \
+               -o -path /usr/lib/modules -o -path /usr/lib/firmware -o -path /usr/share/mime \
+               -o -path /var/lib/pacman -o -path /var/lib/dpkg -o -path /var/lib/apt -o -path /var/lib/rpm \
+               -o -path /var/lib/dnf -o -path /var/lib/zypp -o -path /var/lib/systemd -o -path /var/lib/apk \
+               -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers \
+               -o -path /var/lib/machines -o -path /var/lib/libvirt -o -path /var/lib/flatpak \
+               -o -path /var/lib/snapd -o -path /var/log/journal -o -path /usr/local/bin/cleanway \) -prune -o \
+            \( "${sysmuster[@]:1}" \) -print -prune 2>/dev/null
+    done | sort -u
+}
+
+# Hilfsordner für Zwischenergebnisse, wird am Ende automatisch entfernt
+hilfsordner() {
+    tmp=$(mktemp -d) || exit 1
+    trap 'rm -f -- "$tmp/kand" "$tmp/besitz"; rmdir -- "$tmp"' EXIT
+}
+
+# Ordner im Home, die nie als Ganzes angeboten werden
+GESCHUETZT=' applications autostart color-schemes containers dconf environment.d flatpak fontconfig fonts gnupg gtk-2.0
+ gtk-3.0 gtk-4.0 icons keyrings kwalletd mime pki plasma cleanway ssh systemd themes trash '
+GESCHUETZT=${GESCHUETZT//$'\n'/}
+
+# Allgemeine Ordner, die bei --orphans zu keinem einzelnen Programm gehören
+ALLGEMEIN="$GESCHUETZT backgrounds bash-completion ca-certificates cache cargo config dbus-1 desktop-directories doc
+gvfs-metadata icc info java licenses local locale lost+found man menus mesa_shader_cache mesa_shader_cache_db mozilla
+nv nvidia npm pip private pulse qtproject qt5ct qt6ct radv_builtin_shaders recently-used services session sounds ssl
+steam thumbnails var vulkan wallpapers xdg unity3d kde kde.org kdedefaults sddm rustup node nvm claude audit samba
+cups backups misc"
+
+# ---------- Verwaiste Ordner ----------
+# Alles, was auf ein vorhandenes Programm hinweist. "T" und "O": auch Teiltreffer zählen, "E": nur genau gleich
+bekannte_namen() {
+    {
+        installierte
+        ls /usr/bin /usr/local/bin "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/bin" 2>/dev/null
+        cat /proc/[0-9]*/comm 2>/dev/null
+        command -v flatpak >/dev/null && flatpak list --app --columns=application,name 2>/dev/null | tr '\t' '\n'
+        command -v snap    >/dev/null && snap list 2>/dev/null | awk 'NR > 1 {print $1}'
+        # Startmenü-Einträge
+        find /usr/share/applications /usr/local/share/applications "$DATEN/applications" \
+            -name '*.desktop' -exec sed -nE 's/^(Name|StartupWMClass)=//p' {} + 2>/dev/null
+        find "$HOME" -maxdepth 4 -iname '*.appimage' -printf '%f\n' 2>/dev/null |
+            sed -E 's/[-_ ]?v?[0-9].*//; s/\.[Aa]pp[Ii]mage$//'
+        # Spiele aus allen Steam-Bibliotheken
+        steam_bibliotheken | while IFS= read -r l; do
+            cat "$l"/steamapps/appmanifest_*.acf 2>/dev/null
+        done | sed -nE 's/^[[:space:]]*"(name|installdir)"[[:space:]]+"(.*)"/\2/p'
+    } | sed 's/^/T /'
+    # /opt zählt als Hinweis, kann aber selbst ein Rest sein
+    ls /opt 2>/dev/null | sed 's/^/O /'
+    # jeder Datei- und Ordnername aus den installierten Paketen
+    awk -F/ '{ for (i = 2; i <= NF; i++) if (!($i in da)) { da[$i]; print "E " $i; n = $i; if (sub(/\.[^.]*$/, "", n)) print "E " n } }' "$1"
+}
+
+# Ausgabe je Zeile: "SICHER|UNKLAR <tab> pfad"
+suche_verwaiste() {
+    local besitz=$1 systemordner=$2 ordner
+    {
+        bekannte_namen "$besitz"
+        tr -s ' \n' '\n\n' <<<"$ALLGEMEIN" | sed 's/^/E /'
+        installierte | sed 's/^/I /'
+        entfernte
+        for ordner in "$KONF" "$DATEN" "$STATUS" "$CACHE" "$HOME/.var/app"; do
+            [[ -d $ordner ]] && find "$ordner" -mindepth 1 -maxdepth 2 -path "$DATEN/Trash" -prune -o \
+                -type d ! -name '*'$'[\n\t]''*' \( -path "$ordner/*/*" -printf '2 %p\n' -o -printf '1 %p\n' \) 2>/dev/null
+        done
+        find "$HOME" -mindepth 1 -maxdepth 1 -type d -name '.*' ! -name '*'$'[\n\t]''*' -printf '1 %p\n' 2>/dev/null
+        [[ -n $systemordner ]] && sed 's/^/1 /' <<<"$systemordner"
+    } | awk '
+        function norm(n) { n = tolower(n); gsub(/[^a-z0-9]/, "", n); return n }
+        function kurz(n) { n = tolower(n); sub(/-(bin|git|appimage|stable|esr)$/, "", n); return n }
+        function bekannt(n,   t) {
+            if (n in genau) return 1
+            for (t in teil) if (index(t, n) || (length(t) >= 5 && index(n, t))) return 1
+            return 0
+        }
+        { typ = $1; rest = substr($0, length($1) + 2) }
+        typ == "T" { n = norm(rest); if (length(n) > 2) { teil[n]; genau[n]; vorhanden[n] } next }
+        typ == "O" { n = norm(rest); if (length(n) > 2) { teil[n]; genau[n] } next }
+        typ == "E" { n = norm(rest); if (n != "") genau[n]; next }
+        typ == "I" { da[kurz(rest)]; next }
+        typ == "R" { k = kurz($2); if (length(k) > 2) weg[k]; next }
+        {
+            b = rest; sub(/.*\//, "", b); sub(/^\./, "", b); k = tolower(b); n = norm(b)
+            if ((k in weg) && !(k in da)) {
+                # Programm gibt es noch auf anderem Weg (Flatpak, von Hand)? Dann nicht sicher
+                print ((n in vorhanden) ? "UNKLAR" : "SICHER") "\t" rest; next
+            }
+            if (typ == "2" || length(n) < 3) next
+            l = b; sub(/.*\./, "", l); l = norm(l)       # org.kde.kate -> kate
+            if (bekannt(n) || (length(l) > 2 && bekannt(l))) next
+            print "UNKLAR\t" rest
+        }' | sort -u
+}
+
+modus_verwaist() {
+    local ordner systemordner art p t unklar=() kuerzlich=()
+    [[ -n $PM ]] || fehler "Ohne unterstützten Paketmanager kann ich das nicht sicher prüfen." \
+                           "Without a supported package manager I cannot check this safely."
+    hilfsordner
+    m "Vergleiche deine Ordner mit allen installierten Programmen, das dauert kurz ..." \
+      "Comparing your folders with all installed programs, this takes a moment ..."
+    schreibe_besitz "$tmp/besitz" ||
+        fehler "Dateiliste vom Paketmanager ist unvollständig, ich breche lieber ab." \
+               "The package manager's file list looks incomplete, stopping to be safe."
+    for ordner in /etc /var/lib /var/cache /var/log /var/opt /usr/share /usr/lib; do
+        find "$ordner" -xdev -mindepth 1 -maxdepth 1 -type d ! -name '*'$'[\n\t]''*' 2>/dev/null
+    done >"$tmp/kand"
+    systemordner=$(nur_herrenlose "$tmp/kand" "$tmp/besitz")
+
+    while IFS=$'\t' read -r art p; do
+        behalten "$p" && continue
+        if [[ $art == SICHER ]]; then treffer+=("$p"); etikett[$p]=sicher; else unklar+=("$p"); fi
+    done < <(suche_verwaiste "$tmp/besitz" "$systemordner")
+    for p in "${unklar[@]}"; do
+        # Ordner nicht doppelt anbieten, wenn schon ein Unterordner in der Liste ist
+        for t in "${treffer[@]}"; do [[ $t == "$p"/* ]] && continue 2; done
+        # Was sich in den letzten 14 Tagen geändert hat, ist vermutlich noch in Verwendung
+        if [[ -n $(find "$p" -type f -mtime -14 -print -quit 2>/dev/null) ]]; then
+            kuerzlich+=("$(anzeige "$p")")
+        else
+            treffer+=("$p"); etikett[$p]=unklar
+        fi
+    done
+    if (( ${#kuerzlich[@]} )); then
+        echo
+        m "Übersprungen, weil in den letzten 14 Tagen benutzt:" "Skipped because they were used in the last 14 days:"
+        printf '  %s\n' "${kuerzlich[@]}"
+    fi
+    if (( ${#treffer[@]} )); then
+        echo
+        m "sicher = laut Log von dir deinstalliert" "sure    = uninstalled by you according to the log"
+        m "unklar = kein passendes Programm gefunden. Kann aber auch ein Spielstand oder ein" \
+          "unclear = no matching program found. Could still be a save game or a program"
+        m "         Programm von Hand sein, also vorher reinschauen!" \
+          "          installed by hand, so take a look first!"
+    fi
+}
+
+# ---------- Ein Programm ----------
+modus_programm() {
+    local wort kurz n ordner kand p art namen=() homemuster=() geheim uid
+    local paket=$1
+    for wort in "$@"; do
+        [[ $wort =~ ^[A-Za-z0-9][A-Za-z0-9@._+-]{2,}$ ]] ||
+            fehler "Ungültiges Suchwort: '$wort' (mind. 3 Zeichen, keine Sonderzeichen)" \
+                   "Invalid search term: '$wort' (at least 3 characters, no special characters)"
+        kurz=$(kurzname "$wort")
+        suchwoerter+=("$kurz")
+        homemuster+=(-o -iname "*$kurz*")
+        sysmuster+=(-o -iname "$kurz" -o -iname "${kurz}[!a-zA-Z]*")   # im System strenger
+    done
+
+    # 1. Deinstallieren, falls noch installiert
+    if [[ -z $PM ]]; then
+        m "Paketmanager wird nicht unterstützt, suche nur im Home nach Resten." \
+          "Unsupported package manager, only looking for leftovers in your home."
+        m "Achtung: Ob '$paket' noch installiert ist, kann ich hier nicht prüfen." \
+          "Warning: I cannot check whether '$paket' is still installed."
+    elif ist_installiert "$paket"; then
+        # Namen der Startdateien merken, solange der Paketmanager sie noch kennt
+        mapfile -t namen < <(dateien "$paket" |
+            sed -nE 's#^/?usr/(bin|games)/([^/]+)$#\2#p; s#^/?usr/share/applications/([^/]+)\.desktop$#\1#p' |
+            grep -E '^[A-Za-z0-9._+-]{3,}$' | sort -u)
+        if (( ${#namen[@]} <= 6 )); then
+            for n in "${namen[@]}"; do
+                suchwoerter+=("$n"); homemuster+=(-o -iname "$n"); sysmuster+=(-o -iname "$n")
+            done
+        fi
+        if (( probelauf )); then
+            m "'$paket' ist installiert ($PM)." "'$paket' is installed ($PM)."
+        elif ja "'$paket' ist installiert ($PM). Jetzt deinstallieren?" "'$paket' is installed ($PM). Uninstall now?"; then
+            entfernen "$paket"
+            # Nachschauen statt vertrauen: "Nein" beim Paketmanager gilt nicht überall als Fehler
+            ist_installiert "$paket" &&
+                fehler "'$paket' ist noch installiert. Abgebrochen, keine Ordner gelöscht." \
+                       "'$paket' is still installed. Stopped, no folders were removed."
+        else
+            m "Achtung: '$paket' bleibt installiert, die Ordner sind also evtl. noch in Verwendung!" \
+              "Warning: '$paket' stays installed, so its folders may still be in use!"
+        fi
+    else
+        m "Kein installiertes Paket '$paket', suche nur nach Resten." \
+          "No installed package '$paket', only looking for leftovers."
+        n=$(installierte | grep -iF -- "$paket" | head -n 15)
+        [[ -n $n ]] && { m "Ähnliche installierte Pakete:" "Similar installed packages:"; printf '%s\n' "$n"; }
+    fi
+
+    # 2. Reste im Home suchen
+    kand=("${homemuster[@]:1}")
+    while IFS= read -r -d '' p; do
+        geheim=${p##*/}; geheim=${geheim#.}
+        [[ $GESCHUETZT == *" ${geheim,,} "* ]] || treffer+=("$p")
+    done < <(
+        {
+            for ordner in "$KONF" "$DATEN" "$STATUS" "$CACHE" "$HOME/.var/app" "$HOME/.local/bin" "$HOME/.local/lib"; do
+                [[ -d $ordner ]] && find "$ordner" -mindepth 1 -maxdepth 2 \
+                    \( -path "$DATEN/Trash" -o -path "$DATEN/icons" -o -path "$DATEN/themes" \) -prune -o \
+                    \( "${kand[@]}" \) -print0 -prune 2>/dev/null
+            done
+            # versteckte Ordner direkt im Home, z. B. ~/.mozilla/firefox
+            find "$HOME" -mindepth 1 -maxdepth 2 \
+                \( -path "$HOME/[!.]*" -o -path "$HOME/.config" -o -path "$HOME/.local" \
+                   -o -path "$HOME/.cache" -o -path "$HOME/.var" -o -path "$HOME/.ssh" \
+                   -o -path "$HOME/.gnupg" -o -path "$HOME/.icons" -o -path "$HOME/.themes" \
+                   -o -path "$KONF" -o -path "$DATEN" -o -path "$STATUS" -o -path "$CACHE" \) -prune -o \
+                \( "${kand[@]}" \) -print0 -prune 2>/dev/null
+            # Eigene Icons legen Programme nur in hicolor ab, alle anderen Ordner sind Icon-Themes
+            [[ -d $DATEN/icons/hicolor ]] && find "$DATEN/icons/hicolor" -mindepth 1 -maxdepth 4 \
+                \( "${kand[@]}" \) -print0 -prune 2>/dev/null
+            # sichtbare Ordner direkt im Home nur bei genau gleichem Namen, z. B. ~/yay
+            for wort in "$@"; do
+                find "$HOME" -mindepth 1 -maxdepth 1 -type d -iname "$(kurzname "$wort")" -print0 2>/dev/null
+            done
+        } | sort -zu
+    )
+
+    # 3. Reste im System suchen
+    if [[ -n $PM ]]; then
+        hilfsordner
+        system_kandidaten >"$tmp/kand"
+        if [[ -s $tmp/kand ]]; then
+            if schreibe_besitz "$tmp/besitz"; then
+                mapfile -t -O "${#treffer[@]}" treffer < <(nur_herrenlose "$tmp/kand" "$tmp/besitz")
+            else
+                m "Dateiliste vom Paketmanager ist unvollständig, das System lasse ich darum aus." \
+                  "The package manager's file list looks incomplete, so I leave the system alone."
+            fi
+        fi
+        # Übrig gebliebener Systembenutzer? Nur Hinweis, nichts wird gelöscht
+        kurz=$(kurzname "$paket")
+        uid=$(getent passwd "$kurz" 2>/dev/null | cut -d: -f3)
+        if [[ -n $uid ]] && (( uid > 0 && uid < 1000 )) && ! ist_installiert "$paket"; then
+            m "Hinweis: Den Systembenutzer '$kurz' gibt es noch." "Note: The system user '$kurz' still exists."
+        fi
+    fi
+
+    # 4. Nur ähnliche Namen und Ordner anderer installierter Pakete kennzeichnen
+    n=$(installierte | tr '[:upper:]' '[:lower:]')
+    for p in "${treffer[@]}"; do
+        art=${p##*/}; art=${art#.}
+        if ! passt_genau "$art"; then etikett[$p]=aehnlich
+        elif [[ ${art,,} != "${paket,,}" ]] && grep -qxF -- "${art,,}" <<<"$n"; then etikett[$p]=aehnlich
+        fi
+    done
+    for p in "${treffer[@]}"; do
+        [[ ${etikett[$p]:-} == aehnlich ]] || continue
+        echo
+        m "ähnlich = heißt nur so ähnlich, gehört vielleicht zu einem anderen Programm" \
+          "similar = only a similar name, may belong to a different program"
+        break
+    done
+}
+
+etikett_text() {
+    case $1 in
+        sicher)   m "sicher  " "sure    " ;;
+        unklar)   m "unklar  " "unclear " ;;
+        aehnlich) m "ähnlich " "similar " ;;
+        *)        if (( ${#etikett[@]} )); then echo "        "; else echo ""; fi ;;
+    esac
+}
+
+# ---------- Auswählen und verschieben ----------
+auswahl_und_weg() {
+    local i p art auswahl nr frage weg=() heim=() sys=() papierkorb ziel
+    if (( ${#treffer[@]} == 0 )); then
+        if (( verwaist )); then m "Keine verwaisten Ordner gefunden." "No orphaned folders found."
+        else m "Keine Reste gefunden. Tipp: Hersteller als zweites Suchwort probieren." \
+               "No leftovers found. Tip: try the vendor as a second search term."; fi
+        return
+    fi
+
+    echo
+    m "Gefunden:" "Found:"
+    for i in "${!treffer[@]}"; do
+        p=${treffer[i]}
+        if im_home "$p"; then art="      "; else art="SYSTEM"; fi
+        printf '%3d) %s%s %6s  %s  %s\n' "$((i + 1))" "$(etikett_text "${etikett[$p]:-}")" "$art" \
+            "$(du -sh -- "$p" 2>/dev/null | cut -f1)" \
+            "$(date -d "@$(stat -c %Y -- "$p")" +%Y-%m-%d 2>/dev/null)" "$(anzeige "$p")"
+    done
+    echo
+    if (( probelauf )); then m "Probelauf, nichts gelöscht." "Dry run, nothing removed."; return; fi
+
+    if (( verwaist )); then
+        frage=$(m "Welche sollen weg? (z. B. 1 3 5-8 | s = alle sicheren | Enter = keine)" \
+                  "Which ones should go? (e.g. 1 3 5-8 | s = all sure ones | Enter = none)")
+    else
+        frage=$(m "Welche sollen weg? (z. B. 1 3 5-8 | a = alle ohne ähnliche | h = nur Home | Enter = keine)" \
+                  "Which ones should go? (e.g. 1 3 5-8 | a = all except similar | h = home only | Enter = none)")
+    fi
+    auswahl=
+    read -rp "$frage " auswahl
+    auswahl=${auswahl,,}
+    if (( verwaist )) && [[ $auswahl == s ]]; then
+        for p in "${treffer[@]}"; do [[ ${etikett[$p]:-} == sicher ]] && weg+=("$p"); done
+    elif (( ! verwaist )) && [[ $auswahl =~ ^(a|alle|alles|all|h)$ ]]; then
+        for p in "${treffer[@]}"; do
+            [[ ${etikett[$p]:-} == aehnlich ]] && continue
+            [[ $auswahl == h ]] && ! im_home "$p" && continue
+            weg+=("$p")
+        done
+        (( ${#weg[@]} )) || m "Dabei ist nichts Passendes. Du kannst einzelne Nummern eingeben." \
+                              "Nothing matches that. You can enter single numbers."
+    else
+        set -f
+        for nr in ${auswahl//,/ }; do
+            if [[ $nr =~ ^[1-9][0-9]{0,4}$ ]] && (( nr <= ${#treffer[@]} )); then
+                weg+=("${treffer[nr - 1]}")
+            elif [[ $nr =~ ^([1-9][0-9]{0,4})-([1-9][0-9]{0,4})$ ]] &&
+                 (( BASH_REMATCH[1] <= BASH_REMATCH[2] && BASH_REMATCH[2] <= ${#treffer[@]} )); then
+                weg+=("${treffer[@]:BASH_REMATCH[1]-1:BASH_REMATCH[2]-BASH_REMATCH[1]+1}")
+            else
+                fehler "Ungültige Eingabe: '$nr'. Nichts gelöscht." "Invalid input: '$nr'. Nothing removed."
+            fi
+        done
+        set +f
+    fi
+    (( ${#weg[@]} )) || { m "Nichts gelöscht." "Nothing removed."; return; }
+    for p in "${weg[@]}"; do if im_home "$p"; then heim+=("$p"); else sys+=("$p"); fi; done
+
+    # Home: in den normalen Papierkorb
+    if (( ${#heim[@]} )); then
+        echo
+        for p in "${heim[@]}"; do echo "  $(anzeige "$p")"; done
+        if ja "In den Papierkorb verschieben?" "Move to trash?"; then
+            if   command -v gio       >/dev/null; then papierkorb=(gio trash --)
+            elif command -v trash-put >/dev/null; then papierkorb=(trash-put --)
+            else fehler "Kein Papierkorb-Tool gefunden. Bitte 'trash-cli' installieren. Nichts gelöscht." \
+                        "No trash tool found. Please install 'trash-cli'. Nothing removed."; fi
+            for p in "${heim[@]}"; do
+                [[ -e $p || -L $p ]] || continue
+                if "${papierkorb[@]}" "$p"; then m "weg: $(anzeige "$p")" "removed: $(anzeige "$p")"
+                else m "FEHLER: $(anzeige "$p")" "FAILED: $(anzeige "$p")"; fi
+            done
+        else
+            m "Im Home nichts gelöscht." "Nothing removed from your home."
+        fi
+    fi
+
+    # System: mit Root-Rechten in den System-Papierkorb
+    if (( ${#sys[@]} )); then
+        echo
+        m "ACHTUNG, diese Sachen liegen im System:" "WARNING, these are system files:"
+        printf '  %s\n' "${sys[@]}"
+        ja "Mit Root-Rechten nach $SYSTEMKORB verschieben?" "Move them to $SYSTEMKORB as root?" ||
+            { m "Im System nichts gelöscht." "Nothing removed from the system."; return; }
+        ziel=$SYSTEMKORB/$(date +%Y-%m-%d_%H%M%S)
+        als_root mkdir -p -m 700 -- "$SYSTEMKORB" || exit 1
+        for p in "${sys[@]}"; do
+            if als_root mkdir -p -- "$ziel${p%/*}" && als_root mv -T -- "$p" "$ziel$p"; then m "weg: $p" "removed: $p"
+            else m "FEHLER: $p" "FAILED: $p"; fi
+        done
+        [[ -d /run/systemd/system && " ${sys[*]}" == *" /etc/systemd/"* ]] && als_root systemctl daemon-reload
+        echo
+        m "Zurückholen:       sudo mv $ziel/PFAD /PFAD" "Restore:            sudo mv $ziel/PATH /PATH"
+        m "Endgültig löschen: cleanway --empty" "Delete permanently: cleanway --empty"
+    fi
+}
+
+# ---------- Kleine Modi ----------
+hilfe() {
+    m "cleanway $VERSION - Programme samt Resten sauber entfernen
+
+Aufruf:
+  cleanway <programm> [weitere suchwörter]   deinstallieren und Reste aufräumen
+  cleanway --orphans            Ordner suchen, zu denen kein Programm mehr passt
+  cleanway --old                Reste von laut Log deinstallierten Programmen zeigen
+  cleanway --keep [name]        Name bei --orphans und --old nie anbieten (ohne Name: Liste)
+  cleanway --unkeep <name>      Name wieder von der Behalten-Liste nehmen
+  cleanway --empty              System-Papierkorb endgültig löschen
+  cleanway --dry-run <...>      nur zeigen, nichts ändern (auch mit --orphans)
+  cleanway --version            Version anzeigen
+
+Paketmanager: ${PM:-nicht unterstützt, nur Restesuche im Home}" \
+      "cleanway $VERSION - remove programs together with their leftovers
+
+Usage:
+  cleanway <program> [more search terms]     uninstall and clean up leftovers
+  cleanway --orphans            find folders that no longer match any program
+  cleanway --old                show leftovers of programs uninstalled according to the log
+  cleanway --keep [name]        never offer this name in --orphans and --old (no name: show list)
+  cleanway --unkeep <name>      take a name off the keep list
+  cleanway --empty              permanently delete the system trash
+  cleanway --dry-run <...>      only show, change nothing (also with --orphans)
+  cleanway --version            show the version
+
+Package manager: ${PM:-unsupported, only looking for leftovers in your home}"
+}
+
+behalten() { [[ -s $BEHALTEN ]] && grep -qiF -f "$BEHALTEN" <<<"${1##*/}"; }
+
+modus_liste() {    # --keep / --unkeep
+    local modus=$1 wort rest; shift
+    if (( $# == 0 )); then
+        if [[ -s $BEHALTEN ]]; then m "Wird immer behalten:" "Always kept:"; sed 's/^/  /' "$BEHALTEN"
+        else m "Die Behalten-Liste ist leer." "The keep list is empty."; fi
+        return
+    fi
+    for wort in "$@"; do
+        [[ $wort =~ ^[A-Za-z0-9][A-Za-z0-9@._+-]{2,}$ ]] ||
+            fehler "Ungültiger Name: '$wort' (mind. 3 Zeichen, keine Sonderzeichen)" \
+                   "Invalid name: '$wort' (at least 3 characters, no special characters)"
+    done
+    mkdir -p -- "${BEHALTEN%/*}" && touch -- "$BEHALTEN" || exit 1
+    for wort in "$@"; do
+        if [[ $modus == behalten ]]; then
+            grep -qixF -- "$wort" "$BEHALTEN" || echo "$wort" >>"$BEHALTEN" || exit 1
+            m "'$wort' wird ab jetzt immer behalten." "'$wort' will always be kept from now on."
+        elif grep -qixF -- "$wort" "$BEHALTEN"; then
+            rest=$(grep -vixF -- "$wort" "$BEHALTEN")
+            printf '%s' "${rest:+$rest$'\n'}" >"$BEHALTEN" || exit 1
+            m "'$wort' ist nicht mehr auf der Behalten-Liste." "'$wort' is no longer on the keep list."
+        else
+            m "'$wort' war nicht auf der Behalten-Liste." "'$wort' was not on the keep list."
+        fi
+    done
+}
+
+modus_leeren() {
+    local inhalt anzahl
+    [[ -d $SYSTEMKORB ]] || { m "Der System-Papierkorb ist leer." "The system trash is empty."; return; }
+    m "Inhalt von $SYSTEMKORB:" "Contents of $SYSTEMKORB:"
+    inhalt=$(als_root find "$SYSTEMKORB" -mindepth 2 \( ! -type d -o -empty \) -print) || exit 1
+    anzahl=$(grep -c . <<<"$inhalt")
+    head -n 40 <<<"$inhalt"
+    (( anzahl > 40 )) && m "... und $((anzahl - 40)) weitere" "... and $((anzahl - 40)) more"
+    if ja "Alles endgültig löschen? Das geht nicht rückgängig." "Delete all of it permanently? This cannot be undone."; then
+        als_root rm -rf -- "$SYSTEMKORB" && m "System-Papierkorb geleert." "System trash emptied."
+    else
+        m "Nichts gelöscht." "Nothing removed."
+    fi
+}
+
+modus_alt() {
+    local log ordner zeile gefunden=0 text; log=$(logdatei)
+    [[ -n $log ]] || fehler "--old geht hier nicht, das kann nur pacman, apt und zypper." \
+                            "--old is not available here, it needs pacman, apt or zypper."
+    [[ -r $log ]] || fehler "$log fehlt oder ist nicht lesbar." "$log is missing or not readable."
+    m "Reste von Programmen, die laut Log deinstalliert wurden:" "Leftovers of programs uninstalled according to the log:"
+    echo
+    text=$(m "entfernt am" "removed")
+    while IFS= read -r zeile; do
+        behalten "$zeile" && continue
+        echo "$zeile"; gefunden=1
+    done < <({
+        installierte | sed 's/^/I /'
+        entfernte
+        for ordner in "$KONF" "$DATEN" "$STATUS" "$CACHE" "$HOME/.var/app"; do
+            [[ -d $ordner ]] && find "$ordner" -mindepth 1 -maxdepth 2 \
+                -path "$DATEN/Trash" -prune -o -type d -printf 'D %p\n' 2>/dev/null
+        done
+        find "$HOME" -mindepth 1 -maxdepth 1 -type d -name '.*' -printf 'D %p\n' 2>/dev/null
+    } | awk -v home="$HOME/" -v text="$text" '
+        function kurz(n) { n = tolower(n); sub(/-(bin|git|appimage|stable|esr)$/, "", n); return n }
+        $1 == "I" { da[kurz($2)] = 1; next }
+        $1 == "R" { k = kurz($2); if (length(k) > 2 && $3 >= datum[k]) { paket[k] = $2; datum[k] = $3 } next }
+        {
+            p = substr($0, 3); n = p; sub(/.*\//, "", n); sub(/^\./, "", n); n = tolower(n)
+            if ((n in paket) && !(n in da)) {
+                if (index(p, home) == 1) p = "~/" substr(p, length(home) + 1)
+                printf "%-24s %s %s   %s\n", paket[n], text, datum[n], p
+            }
+        }' | sort)
+    (( gefunden )) || m "Nichts gefunden." "Nothing found."
+    echo
+    m "Zum Aufräumen: cleanway <name>" "To clean up: cleanway <name>"
+}
+
+# ---------- Start ----------
+[[ -n ${HOME:-} && $HOME == /?* && -d $HOME ]] || fehler "HOME ist nicht richtig gesetzt." "HOME is not set correctly."
+HOME=${HOME%/}
+KONF=${XDG_CONFIG_HOME:-$HOME/.config}
+DATEN=${XDG_DATA_HOME:-$HOME/.local/share}
+STATUS=${XDG_STATE_HOME:-$HOME/.local/state}
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}
+BEHALTEN=$KONF/cleanway/keep
+PM=$(erkenne_pm)
+treffer=(); suchwoerter=(); sysmuster=(); verwaist=0; probelauf=0
+declare -A etikett=()
+
+if [[ ${1:-} == --dry-run || ${1:-} == -n ]]; then probelauf=1; shift; fi
+case ${1:-} in
+    ''|-h|--help) hilfe; exit 0 ;;
+    -V|--version)         echo "cleanway $VERSION"; exit 0 ;;
+esac
+(( EUID != 0 )) || fehler "Bitte ohne sudo starten, sonst wird in /root gesucht." \
+                          "Please run without sudo, otherwise /root would be searched."
+[[ $(find --version 2>/dev/null) == *GNU* ]] ||
+    fehler "Es fehlt GNU find. Bitte das Paket 'findutils' installieren." "GNU find is missing. Please install 'findutils'."
+
+case $1 in
+    --old)           modus_alt ;;
+    --empty)      if (( probelauf )); then hilfe; else modus_leeren; fi ;;
+    --keep)     shift; modus_liste behalten "$@" ;;
+    --unkeep)  shift; modus_liste vergessen "$@" ;;
+    --orphans)  verwaist=1; modus_verwaist; auswahl_und_weg ;;
+    -*)                    fehler "Unbekannte Option: '$1'. Hilfe: cleanway --help" "Unknown option: '$1'. Help: cleanway --help" ;;
+    *)                     modus_programm "$@"; auswahl_und_weg ;;
+esac
+exit 0
